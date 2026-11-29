@@ -26,7 +26,7 @@ from xml.sax.saxutils import escape as _escape_xml
 
 from .forms import AreaForm, AvisosForm, PerfilDatosForm, PhoneForm, ProtectHoursForm, SignupForm, WorkHoursForm
 from .models import Profile, User, generate_link_code
-from .telegram import enviar_mensaje_telegram
+from .telegram import enviar_mensaje_telegram, responder_callback_telegram
 
 logger = logging.getLogger(__name__)
 
@@ -250,8 +250,25 @@ VINCULAR_RE = re.compile(r"^/(?:vincular|start)\s+([A-Za-z0-9]+)")
 
 VISTO_RE = re.compile(r"^/visto\b", re.IGNORECASE)
 
+DESVINCULAR_RE = re.compile(r"^/desvincular\b", re.IGNORECASE)
 
-def _confirmar_visto(chat_id):
+CALLBACK_VISTO_RE = re.compile(r"^visto:(\d+)$")
+
+
+def _desvincular_telegram(chat_id):
+    """TR-75: permite desvincular directo desde Telegram, sin tener que iniciar sesión
+    en la web. Util cuando la persona ya no recuerda en qué cuenta quedó vinculada."""
+    profile = Profile.objects.filter(telegram_chat_id=str(chat_id)).first()
+    if profile is None:
+        enviar_mensaje_telegram(str(chat_id), "Este chat no está vinculado a ninguna cuenta de Quedamos.")
+        return
+    profile.telegram_chat_id = None
+    profile.telegram_vinculado_en = None
+    profile.save(update_fields=["telegram_chat_id", "telegram_vinculado_en"])
+    enviar_mensaje_telegram(str(chat_id), "Listo, desvinculamos este chat de Quedamos. Ya no te llegarán avisos aquí.")
+
+
+def _confirmar_visto(chat_id, solicitud_id=None):
     """TR-85: marca la reunión más próxima sin confirmar como vista por esta persona."""
     profile = Profile.objects.filter(telegram_chat_id=str(chat_id)).first()
     if profile is None:
@@ -260,16 +277,16 @@ def _confirmar_visto(chat_id):
 
     user_id = profile.user_id
     linked_execs = AssistantLink.objects.filter(assistant_id=user_id).values("executive_id")
-    solicitud = (
-        MeetingRequest.objects.filter(
-            Q(executive_id=user_id) | Q(executive_id__in=linked_execs) | Q(created_by_id=user_id),
-            status=MeetingRequest.Status.APROBADA,
-            confirmado_en__isnull=True,
-            approved_start__gt=timezone.now() - timedelta(minutes=5),
-        )
-        .order_by("approved_start")
-        .first()
+    solicitudes = MeetingRequest.objects.filter(
+        Q(executive_id=user_id) | Q(executive_id__in=linked_execs) | Q(created_by_id=user_id),
+        status=MeetingRequest.Status.APROBADA,
+        confirmado_en__isnull=True,
+        approved_start__gt=timezone.now() - timedelta(minutes=5),
     )
+    if solicitud_id is not None:
+        solicitud = solicitudes.filter(pk=solicitud_id).first()
+    else:
+        solicitud = solicitudes.order_by("approved_start").first()
     if solicitud is None:
         enviar_mensaje_telegram(str(chat_id), "No encontramos una reunión pendiente de confirmar.")
         return
@@ -277,6 +294,23 @@ def _confirmar_visto(chat_id):
     solicitud.confirmado_en = timezone.now()
     solicitud.save(update_fields=["confirmado_en"])
     enviar_mensaje_telegram(str(chat_id), "¡Gracias! Quedó confirmado que ya lo viste.")
+
+
+def _procesar_callback(callback):
+    """TR-75: atiende el click del botón 'Ya lo vi' en línea. Siempre responde el
+    callback (así el botón deja de mostrar el 'cargando' en Telegram)."""
+    callback_id = callback.get("id")
+    chat = (callback.get("message") or {}).get("chat") or {}
+    chat_id = chat.get("id")
+    datos = callback.get("data") or ""
+    match = CALLBACK_VISTO_RE.match(datos)
+    if not match or chat_id is None:
+        if callback_id:
+            responder_callback_telegram(callback_id)
+        return
+    _confirmar_visto(chat_id, solicitud_id=int(match.group(1)))
+    if callback_id:
+        responder_callback_telegram(callback_id, "¡Listo!")
 
 @csrf_exempt
 @require_POST
@@ -291,6 +325,11 @@ def telegram_webhook(request):
     except (ValueError, UnicodeDecodeError):
         return HttpResponse(status=400)
 
+    callback = data.get("callback_query")
+    if callback:
+        _procesar_callback(callback)
+        return HttpResponse(status=200)
+
     message = data.get("message") or {}
     chat = message.get("chat") or {}
     chat_id = chat.get("id")
@@ -304,6 +343,8 @@ def telegram_webhook(request):
     if not match:
         if VISTO_RE.match(texto_limpio):
             _confirmar_visto(chat_id)
+        elif DESVINCULAR_RE.match(texto_limpio):
+            _desvincular_telegram(chat_id)
         return HttpResponse(status=200)
 
     code = match.group(1).upper()
