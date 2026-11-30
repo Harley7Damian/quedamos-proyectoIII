@@ -17,7 +17,7 @@ from django.utils import timezone
 from accounts.llamadas import hacer_llamada_recordatorio
 from accounts.models import Profile
 from accounts.recordatorios import ANTELACION_MAXIMA, ANTELACION_MAXIMA_LLAMADA, mensaje_aviso, texto_llamada_recordatorio
-from accounts.telegram import enviar_mensaje_telegram
+from accounts.telegram import enviar_mensaje_telegram, teclado_visto
 
 from meetings.models import AvisoEnviado, MeetingRequest
 
@@ -58,7 +58,9 @@ class Command(BaseCommand):
         if not perfil.telegram_chat_id and not self._debe_llamar(solicitud, perfil, minutos, antelaciones):
             return  # sin canal: no se marca, para que lo reciba si vincula Telegram dentro de la ventana
         if perfil.telegram_chat_id:
-            enviar_mensaje_telegram(perfil.telegram_chat_id, mensaje_aviso(solicitud, minutos))
+            # El botón "Ya lo vi" solo tiene sentido cerca de la reunión (TR-75).
+            botones = teclado_visto(solicitud.pk) if minutos in (30, 5) else None
+            enviar_mensaje_telegram(perfil.telegram_chat_id, mensaje_aviso(solicitud, minutos), botones=botones)
         if self._debe_llamar(solicitud, perfil, minutos, antelaciones):
             hacer_llamada_recordatorio(perfil.telefono, texto_llamada_recordatorio(solicitud, minutos))
         for m in pendientes:

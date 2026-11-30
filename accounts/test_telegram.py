@@ -8,7 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .models import Profile, User
-from .telegram import enviar_mensaje_telegram
+from .telegram import enviar_mensaje_telegram, responder_callback_telegram, teclado_visto
 
 PW = "Secreto-12345"
 
@@ -214,6 +214,33 @@ class EnviarMensajeTelegramTests(TestCase):
             ok = enviar_mensaje_telegram("chat_id_invalido", "hola")
         self.assertFalse(ok)
 
+    @mock.patch("accounts.telegram.requests.post")
+    def test_con_botones_los_manda_como_inline_keyboard(self, post_mock):
+        post_mock.return_value.raise_for_status.return_value = None
+        with self.settings(TELEGRAM_BOT_TOKEN="token-de-prueba"):
+            enviar_mensaje_telegram("123", "hola", botones=teclado_visto(42))
+        payload = post_mock.call_args.kwargs["json"]
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "visto:42")
+
+class TecladoVistoTests(TestCase):
+    def test_arma_el_boton_con_el_id_de_la_solicitud(self):
+        teclado = teclado_visto(99)
+        self.assertEqual(teclado, [[{"text": "Ya lo vi ✅", "callback_data": "visto:99"}]])
+
+
+class ResponderCallbackTelegramTests(TestCase):
+    @mock.patch("accounts.telegram.requests.post")
+    def test_responde_exitosamente(self, post_mock):
+        post_mock.return_value.raise_for_status.return_value = None
+        with self.settings(TELEGRAM_BOT_TOKEN="token-de-prueba"):
+            ok = responder_callback_telegram("cb1", "listo")
+        self.assertTrue(ok)
+
+    def test_sin_token_devuelve_false(self):
+        with self.settings(TELEGRAM_BOT_TOKEN=""):
+            ok = responder_callback_telegram("cb1")
+        self.assertFalse(ok)
+
 @override_settings(TWILIO_AUTH_TOKEN="")
 class LlamadaTwimlTests(TestCase):
     def test_devuelve_twiml_con_el_texto_escapado(self):
@@ -262,6 +289,82 @@ class VistoConfirmaReunionTests(TestCase):
     def test_visto_sin_chat_vinculado_no_rompe(self, enviar_mock):
         r = self._post_update({"message": {"chat": {"id": 999999999}, "text": "/visto"}})
         self.assertEqual(r.status_code, 200)
+
+@override_settings(TELEGRAM_WEBHOOK_SECRET="")
+class BotonYaLoViTests(TestCase):
+    """TR-75: boton 'Ya lo vi' en linea, alternativa a escribir /visto a mano."""
+
+    def setUp(self):
+        self.ejecutivo = mk("boton@x.com", "Ejecutivo Boton", "ejecutivo")
+        self.profile = Profile.objects.create(user=self.ejecutivo, telegram_chat_id="777777")
+
+    def _crear_reunion(self, confirmado_en=None):
+        from meetings.models import MeetingRequest
+        return MeetingRequest.objects.create(
+            executive=self.ejecutivo,
+            created_by=self.ejecutivo,
+            status=MeetingRequest.Status.APROBADA,
+            approved_start=timezone.now() + timedelta(minutes=3),
+            approved_end=timezone.now() + timedelta(minutes=33),
+            confirmado_en=confirmado_en,
+        )
+
+    def _post_callback(self, chat_id, data, callback_id="cb1"):
+        payload = {
+            "callback_query": {
+                "id": callback_id,
+                "message": {"chat": {"id": chat_id}},
+                "data": data,
+            }
+        }
+        return self.client.post(
+            reverse("telegram_webhook"), data=json.dumps(payload), content_type="application/json",
+        )
+
+    @mock.patch("accounts.views.responder_callback_telegram")
+    @mock.patch("accounts.views.enviar_mensaje_telegram")
+    def test_click_en_boton_confirma_la_reunion_indicada(self, enviar_mock, responder_mock):
+        solicitud = self._crear_reunion()
+        r = self._post_callback(777777, f"visto:{solicitud.pk}")
+        self.assertEqual(r.status_code, 200)
+        solicitud.refresh_from_db()
+        self.assertIsNotNone(solicitud.confirmado_en)
+        responder_mock.assert_called_once_with("cb1", "¡Listo!")
+
+    @mock.patch("accounts.views.responder_callback_telegram")
+    @mock.patch("accounts.views.enviar_mensaje_telegram")
+    def test_callback_con_datos_invalidos_solo_responde_sin_romper(self, enviar_mock, responder_mock):
+        r = self._post_callback(777777, "algo-que-no-es-visto")
+        self.assertEqual(r.status_code, 200)
+        responder_mock.assert_called_once_with("cb1")
+        enviar_mock.assert_not_called()
+
+
+@override_settings(TELEGRAM_WEBHOOK_SECRET="")
+class DesvincularPorTelegramTests(TestCase):
+    """TR-75: comando /desvincular, para cuando ya no se sabe en que cuenta quedo vinculado el chat."""
+
+    def _post_mensaje(self, chat_id, texto):
+        body = json.dumps({"message": {"chat": {"id": chat_id}, "text": texto}})
+        return self.client.post(reverse("telegram_webhook"), data=body, content_type="application/json")
+
+    @mock.patch("accounts.views.enviar_mensaje_telegram")
+    def test_desvincular_borra_el_chat_id_de_la_cuenta_vinculada(self, enviar_mock):
+        user = mk("desvinc@x.com", "Usuario Desvinculable", "ejecutivo")
+        profile = Profile.objects.create(user=user, telegram_chat_id="321321", telegram_vinculado_en=timezone.now())
+
+        r = self._post_mensaje(321321, "/desvincular")
+
+        self.assertEqual(r.status_code, 200)
+        profile.refresh_from_db()
+        self.assertIsNone(profile.telegram_chat_id)
+        self.assertIsNone(profile.telegram_vinculado_en)
+
+    @mock.patch("accounts.views.enviar_mensaje_telegram")
+    def test_desvincular_sin_cuenta_vinculada_no_rompe(self, enviar_mock):
+        r = self._post_mensaje(999111999, "/desvincular")
+        self.assertEqual(r.status_code, 200)
+        enviar_mock.assert_called_once()
 
 class LlamadaTwimlFirmaTests(TestCase):
     @override_settings(TWILIO_AUTH_TOKEN="token-secreto")
